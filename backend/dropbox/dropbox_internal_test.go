@@ -425,6 +425,8 @@ func newSharingTestFs(t *testing.T, handler http.HandlerFunc) *Fs {
 				encoder.EncodeRightSpace |
 				encoder.EncodeInvalidUtf8,
 		},
+		cfg:     cfg,
+		srv:     files.NewContext(cfg),
 		sharing: sharing.NewContext(cfg),
 		pacer:   fs.NewPacer(context.Background(), pacer.NewDefault(pacer.MinSleep(time.Millisecond))),
 	}
@@ -534,4 +536,79 @@ func TestInternalFindSharedFileCaseInsensitive(t *testing.T) {
 
 	_, err := f.findSharedFile(context.Background(), "no-such-file.txt")
 	assert.ErrorIs(t, err, fs.ErrorObjectNotFound)
+}
+
+// sharedFolderListHandler serves one shared folder and, when asked to list
+// inside its namespace, one file.
+func sharedFolderListHandler(t *testing.T, folderName, folderID, fileName string, fileBody []byte) http.HandlerFunc {
+	t.Helper()
+	meta := fmt.Sprintf(`{".tag":"file","name":%q,"path_display":"/%s","id":"id:notes","size":%d,"rev":"rev","client_modified":"2024-01-01T00:00:00Z","server_modified":"2024-01-01T00:00:00Z","is_downloadable":true}`, fileName, fileName, len(fileBody))
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/list_folders"):
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(sharing.ListFoldersResult{
+				Entries: []*sharing.SharedFolderMetadata{{Name: folderName, SharedFolderId: folderID}},
+			})
+		case strings.HasSuffix(r.URL.Path, "/list_folder"):
+			if !strings.Contains(r.Header.Get("Dropbox-API-Path-Root"), folderID) {
+				http.Error(w, "missing namespace", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprintf(w, `{"entries":[%s],"cursor":"","has_more":false}`, meta)
+		case strings.HasSuffix(r.URL.Path, "/get_metadata"):
+			if !strings.Contains(r.Header.Get("Dropbox-API-Path-Root"), folderID) {
+				http.Error(w, "missing namespace", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, meta)
+		case strings.HasSuffix(r.URL.Path, "/download"):
+			if !strings.Contains(r.Header.Get("Dropbox-API-Path-Root"), folderID) {
+				http.Error(w, "missing namespace", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Dropbox-API-Result", meta)
+			_, _ = w.Write(fileBody)
+		default:
+			http.NotFound(w, r)
+		}
+	}
+}
+
+// TestListSharedFolderReadsContents checks that listing a shared folder
+// returns the files inside it, and that those files can be read.
+func TestListSharedFolderReadsContents(t *testing.T) {
+	const (
+		folderName = "Team"
+		folderID   = "nsid:1"
+		fileName   = "notes.txt"
+	)
+	fileBody := []byte("hello")
+	f := newSharingTestFs(t, sharedFolderListHandler(t, folderName, folderID, fileName, fileBody))
+	f.opt.SharedFolders = true
+	ctx := context.Background()
+
+	root, err := f.List(ctx, "")
+	require.NoError(t, err)
+	require.Len(t, root, 1)
+	assert.Equal(t, folderName, root[0].Remote())
+
+	entries, err := f.List(ctx, folderName)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, folderName+"/"+fileName, entries[0].Remote())
+
+	obj, err := f.NewObject(ctx, folderName+"/"+fileName)
+	require.NoError(t, err)
+	rc, err := obj.Open(ctx)
+	require.NoError(t, err)
+	got, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, fileBody, got)
+
+	_, err = f.List(ctx, "missing")
+	assert.ErrorIs(t, err, fs.ErrorDirNotFound)
 }

@@ -253,8 +253,9 @@ All other operations will be disabled.`,
 			Name: "shared_folders",
 			Help: `Instructs rclone to work on shared folders.
 			
-When this flag is used with no path only the List operation is supported and 
-all available shared folders will be listed. If you specify a path the first part 
+When this flag is used with no path, rclone lists the shared folders and
+reads files inside them. Uploads and deletes are not supported in that
+mode. If you specify a path the first part 
 will be interpreted as the name of shared folder. Rclone will then try to mount this 
 shared to the root namespace. On success shared folder rclone proceeds normally. 
 The shared folder is now pretty much a normal folder and all normal operations 
@@ -399,6 +400,7 @@ type Fs struct {
 	ns             string                // The namespace we are using or "" for none
 	batcher        *batcher.Batcher[*files.UploadSessionFinishArg, *files.FileMetadata]
 	exportExts     []exportExtension
+	cfg            dropbox.Config // SDK config, used to open a shared folder's namespace
 }
 
 type exportType int
@@ -421,6 +423,7 @@ type Object struct {
 	bytes   int64     // size of the object
 	modTime time.Time // time it was last modified
 	hash    string    // content_hash of the object
+	nsID    string    // shared folder namespace, or "" for the member root
 
 	exportType      exportType
 	exportAPIFormat exportAPIFormat
@@ -604,6 +607,7 @@ func NewFs(ctx context.Context, name, root string, m configmap.Mapper) (fs.Fs, e
 		cfg.AsAdminID = opt.ImpersonateAdmin
 	}
 
+	f.cfg = cfg
 	f.srv = files.NewContext(cfg)
 	f.svc = files.NewContext(ucfg)
 	f.sharing = sharing.NewContext(cfg)
@@ -894,7 +898,60 @@ func (f *Fs) NewObject(ctx context.Context, remote string) (fs.Object, error) {
 	if f.opt.SharedFiles {
 		return f.findSharedFile(ctx, remote)
 	}
+	if f.opt.SharedFolders {
+		return f.newSharedFolderObject(ctx, remote)
+	}
 	return f.newObjectWithInfo(ctx, remote, nil)
+}
+
+// newSharedFolderObject resolves remote inside a shared folder's namespace.
+// The first path component is the shared folder name.
+func (f *Fs) newSharedFolderObject(ctx context.Context, remote string) (fs.Object, error) {
+	first, sub, ok := strings.Cut(remote, "/")
+	if !ok || sub == "" {
+		return nil, fs.ErrorObjectNotFound
+	}
+	id, err := f.findSharedFolder(ctx, first)
+	if err != nil {
+		return nil, err
+	}
+	srv := files.NewContext(f.cfg.WithNamespaceID(id))
+	var entry files.IsMetadata
+	err = f.pacer.Call(func() (bool, error) {
+		var apiErr error
+		entry, apiErr = srv.GetMetadataContext(ctx, &files.GetMetadataArg{
+			Path: f.opt.Enc.FromStandardPath("/" + sub),
+		})
+		return shouldRetry(ctx, apiErr)
+	})
+	if err != nil {
+		if e, ok := err.(files.GetMetadataAPIError); ok && e.EndpointError != nil && e.EndpointError.Path != nil && e.EndpointError.Path.Tag == files.LookupErrorNotFound {
+			return nil, fs.ErrorObjectNotFound
+		}
+		return nil, err
+	}
+	fileInfo, ok := entry.(*files.FileMetadata)
+	if !ok {
+		if _, isDir := entry.(*files.FolderMetadata); isDir {
+			return nil, fs.ErrorIsDir
+		}
+		return nil, fs.ErrorObjectNotFound
+	}
+	o, err := f.newObjectWithInfo(ctx, remote, fileInfo)
+	if err != nil {
+		return nil, err
+	}
+	o.(*Object).nsID = id
+	return o, nil
+}
+
+// fileSrv returns the files client for this object.
+// A file inside a shared folder is read from that folder's namespace.
+func (o *Object) fileSrv() files.ContextClient {
+	if o.nsID == "" {
+		return o.fs.srv
+	}
+	return files.NewContext(o.fs.cfg.WithNamespaceID(o.nsID))
 }
 
 // listSharedFolders lists all available shared folders mounted and not mounted
@@ -1088,16 +1145,31 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) (
 		}
 		return list.Flush()
 	}
+	// srv and nsID are the member root unless dir is inside a shared folder.
+	srv := f.srv
+	nsID := ""
+	root := f.slashRoot
 	if f.opt.SharedFolders {
-		err := f.listSharedFolders(ctx, list.Add)
+		if dir == "" {
+			err := f.listSharedFolders(ctx, list.Add)
+			if err != nil {
+				return err
+			}
+			return list.Flush()
+		}
+		// A shared folder is its own namespace. Listing it in the member
+		// root repeats the top-level shared folder names, which do not
+		// belong in the directory.
+		first, sub, _ := strings.Cut(dir, "/")
+		var id string
+		id, err = f.findSharedFolder(ctx, first)
 		if err != nil {
 			return err
 		}
-		return list.Flush()
-	}
-
-	root := f.slashRoot
-	if dir != "" {
+		srv = files.NewContext(f.cfg.WithNamespaceID(id))
+		nsID = id
+		root = "/" + sub
+	} else if dir != "" {
 		root += "/" + dir
 	}
 
@@ -1113,7 +1185,7 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) (
 				arg.Path = "" // Specify root folder as empty string
 			}
 			err = f.pacer.Call(func() (bool, error) {
-				res, err = f.srv.ListFolderContext(ctx, arg)
+				res, err = srv.ListFolderContext(ctx, arg)
 				return shouldRetry(ctx, err)
 			})
 			if err != nil {
@@ -1131,7 +1203,7 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) (
 				Cursor: res.Cursor,
 			}
 			err = f.pacer.Call(func() (bool, error) {
-				res, err = f.srv.ListFolderContinueContext(ctx, &arg)
+				res, err = srv.ListFolderContinueContext(ctx, &arg)
 				return shouldRetry(ctx, err)
 			})
 			if err != nil {
@@ -1189,6 +1261,7 @@ func (f *Fs) ListP(ctx context.Context, dir string, callback fs.ListRCallback) (
 				if err != nil {
 					return err
 				}
+				o.(*Object).nsID = nsID
 				if o.(*Object).exportType.listable() {
 					err = list.Add(o)
 					if err != nil {
@@ -2001,8 +2074,9 @@ func (o *Object) export(ctx context.Context) (in io.ReadCloser, err error) {
 
 	arg := files.ExportArg{Path: o.id, ExportFormat: string(o.exportAPIFormat)}
 	var exportResult *files.ExportResult
+	srv := o.fileSrv()
 	err = o.fs.pacer.Call(func() (bool, error) {
-		exportResult, in, err = o.fs.srv.ExportContext(ctx, &arg)
+		exportResult, in, err = srv.ExportContext(ctx, &arg)
 		return shouldRetry(ctx, err)
 	})
 	if err != nil {
@@ -2043,8 +2117,9 @@ func (o *Object) Open(ctx context.Context, options ...fs.OpenOption) (in io.Read
 		Path:         o.id,
 		ExtraHeaders: headers,
 	}
+	srv := o.fileSrv()
 	err = o.fs.pacer.Call(func() (bool, error) {
-		_, in, err = o.fs.srv.DownloadContext(ctx, &arg)
+		_, in, err = srv.DownloadContext(ctx, &arg)
 		return shouldRetry(ctx, err)
 	})
 
