@@ -2,12 +2,14 @@
 package s3
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math/rand"
 	"net"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -118,6 +120,7 @@ func newServer(ctx context.Context, f fs.Fs, opt *Options, vfsOpt *vfscommon.Opt
 	} else if len(opt.AuthKey) > 0 {
 		w.faker.AddAuthKeys(authList)
 	}
+	w.handler = fixCreateMultipartUploadXML(w.handler)
 
 	w.server, err = httplib.NewServer(ctx,
 		httplib.WithConfig(opt.HTTP),
@@ -271,6 +274,79 @@ func proxyAuthMiddleware(next http.Handler, ws *Server) http.Handler {
 		ctx = context.WithValue(ctx, ctxKeyAccessKeyID, accessKey)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
+}
+
+// fixCreateMultipartUploadXML rewrites a CreateMultipartUpload response so
+// its root element is InitiateMultipartUploadResult.
+//
+// gofakes3 emits the Go type name InitiateMultipartUpload. Strict S3
+// clients reject that and refuse the multipart upload.
+func fixCreateMultipartUploadXML(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isCreateMultipartUpload(r) {
+			next.ServeHTTP(w, r)
+			return
+		}
+		bw := &multipartXMLFixWriter{ResponseWriter: w}
+		next.ServeHTTP(bw, r)
+		bw.flush()
+	})
+}
+
+// isCreateMultipartUpload reports whether r is a CreateMultipartUpload request.
+// Listing uploads is GET ?uploads and must be left alone.
+func isCreateMultipartUpload(r *http.Request) bool {
+	if r.Method != http.MethodPost {
+		return false
+	}
+	q := r.URL.Query()
+	return q.Has("uploads") && q.Get("uploadId") == ""
+}
+
+// rewriteInitiateMultipartUploadXML renames a bare InitiateMultipartUpload
+// root element to InitiateMultipartUploadResult. The match includes the
+// closing '>' so an element that already has the Result suffix is kept.
+func rewriteInitiateMultipartUploadXML(body []byte) []byte {
+	body = bytes.ReplaceAll(body, []byte("<InitiateMultipartUpload>"), []byte("<InitiateMultipartUploadResult>"))
+	return bytes.ReplaceAll(body, []byte("</InitiateMultipartUpload>"), []byte("</InitiateMultipartUploadResult>"))
+}
+
+// multipartXMLFixWriter buffers a CreateMultipartUpload response so its
+// root element can be corrected before the bytes are sent.
+type multipartXMLFixWriter struct {
+	http.ResponseWriter
+	status   int
+	wroteHdr bool
+	buf      bytes.Buffer
+}
+
+func (w *multipartXMLFixWriter) WriteHeader(code int) {
+	if w.wroteHdr {
+		return
+	}
+	w.wroteHdr = true
+	w.status = code
+}
+
+func (w *multipartXMLFixWriter) Write(p []byte) (int, error) {
+	if !w.wroteHdr {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.buf.Write(p)
+}
+
+func (w *multipartXMLFixWriter) flush() {
+	if !w.wroteHdr {
+		return
+	}
+	body := rewriteInitiateMultipartUploadXML(w.buf.Bytes())
+	if w.Header().Get("Content-Length") != "" {
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	}
+	w.ResponseWriter.WriteHeader(w.status)
+	if len(body) > 0 {
+		_, _ = w.ResponseWriter.Write(body)
+	}
 }
 
 // accessDenied writes an S3 AccessDenied error response

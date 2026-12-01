@@ -6,6 +6,7 @@ package s3
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"io"
 	"maps"
@@ -836,4 +837,58 @@ func TestRc(t *testing.T) {
 		"type":           "s3",
 		"vfs_cache_mode": "off",
 	})
+}
+
+// TestCreateMultipartUploadXMLRoot checks that CreateMultipartUpload answers
+// with the root element the S3 API specifies.
+func TestCreateMultipartUploadXMLRoot(t *testing.T) {
+	fstest.Initialise()
+	ctx := context.Background()
+	f, err := fs.NewFs(ctx, t.TempDir())
+	require.NoError(t, err)
+	require.NoError(t, f.Mkdir(ctx, "bucket"))
+
+	endpoint, keyid, keysec, srv := serveS3(t, f)
+	defer func() {
+		assert.NoError(t, srv.Shutdown())
+	}()
+
+	req, err := http.NewRequest(http.MethodPost, endpoint+"/bucket/doc.pdf?uploads", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	err = v4.NewSigner().SignHTTP(ctx, aws.Credentials{AccessKeyID: keyid, SecretAccessKey: keysec}, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", time.Now())
+	require.NoError(t, err)
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+
+	var parsed struct {
+		XMLName  xml.Name `xml:"InitiateMultipartUploadResult"`
+		Bucket   string   `xml:"Bucket"`
+		Key      string   `xml:"Key"`
+		UploadID string   `xml:"UploadId"`
+	}
+	require.NoError(t, xml.Unmarshal(body, &parsed), string(body))
+	assert.Equal(t, "bucket", parsed.Bucket)
+	assert.Equal(t, "doc.pdf", parsed.Key)
+	assert.NotEmpty(t, parsed.UploadID)
+
+	// A failed initiation must keep its status and error document.
+	req, err = http.NewRequest(http.MethodPost, endpoint+"/missing/doc.pdf?uploads", nil)
+	require.NoError(t, err)
+	req.Header.Set("X-Amz-Content-Sha256", "UNSIGNED-PAYLOAD")
+	err = v4.NewSigner().SignHTTP(ctx, aws.Credentials{AccessKeyID: keyid, SecretAccessKey: keysec}, req, "UNSIGNED-PAYLOAD", "s3", "us-east-1", time.Now())
+	require.NoError(t, err)
+	resp, err = http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	body, err = io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(body))
+	assert.Contains(t, string(body), "<Code>NoSuchBucket</Code>")
+	assert.NotContains(t, string(body), "InitiateMultipartUpload")
 }
